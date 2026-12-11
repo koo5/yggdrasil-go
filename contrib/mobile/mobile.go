@@ -4,6 +4,7 @@ import (
 	"crypto/ed25519"
 	"encoding/hex"
 	"encoding/json"
+	"fmt"
 	"net"
 	"regexp"
 	"runtime/debug"
@@ -53,6 +54,23 @@ func (m *Yggdrasil) StartJSON(configjson []byte) error {
 	if err := m.config.UnmarshalHJSON(configjson); err != nil {
 		return err
 	}
+	// Validate the multicast configuration before starting anything, so that
+	// a bad regex doesn't leave a half-started node behind.
+	multicastInterfaces := make([]multicast.MulticastInterface, 0, len(m.config.MulticastInterfaces))
+	for _, intf := range m.config.MulticastInterfaces {
+		regex, err := regexp.Compile(intf.Regex)
+		if err != nil {
+			return fmt.Errorf("invalid multicast interface regex %q: %w", intf.Regex, err)
+		}
+		multicastInterfaces = append(multicastInterfaces, multicast.MulticastInterface{
+			Regex:    regex,
+			Beacon:   intf.Beacon,
+			Listen:   intf.Listen,
+			Port:     intf.Port,
+			Priority: uint8(intf.Priority),
+			Password: intf.Password,
+		})
+	}
 	// Set up the Yggdrasil node itself.
 	{
 		iprange := net.IPNet{
@@ -80,7 +98,7 @@ func (m *Yggdrasil) StartJSON(configjson []byte) error {
 		for _, allowed := range m.config.AllowedPublicKeys {
 			k, err := hex.DecodeString(allowed)
 			if err != nil {
-				panic(err)
+				return fmt.Errorf("invalid allowed public key %q: %w", allowed, err)
 			}
 			options = append(options, core.AllowedPublicKey(k[:]))
 		}
@@ -90,7 +108,7 @@ func (m *Yggdrasil) StartJSON(configjson []byte) error {
 		var err error
 		m.core, err = core.New(m.config.Certificate, logger, options...)
 		if err != nil {
-			panic(err)
+			return err
 		}
 		address, subnet := m.core.Address(), m.core.Subnet()
 		logger.Infof("Your public key is %s", hex.EncodeToString(m.core.PublicKey()))
@@ -99,19 +117,12 @@ func (m *Yggdrasil) StartJSON(configjson []byte) error {
 	}
 
 	// Set up the multicast module.
-	if len(m.config.MulticastInterfaces) > 0 {
+	if len(multicastInterfaces) > 0 {
 		var err error
 		logger.Infof("Initializing multicast %s", "")
-		options := []multicast.SetupOption{}
-		for _, intf := range m.config.MulticastInterfaces {
-			options = append(options, multicast.MulticastInterface{
-				Regex:    regexp.MustCompile(intf.Regex),
-				Beacon:   intf.Beacon,
-				Listen:   intf.Listen,
-				Port:     intf.Port,
-				Priority: uint8(intf.Priority),
-				Password: intf.Password,
-			})
+		options := make([]multicast.SetupOption, 0, len(multicastInterfaces))
+		for _, intf := range multicastInterfaces {
+			options = append(options, intf)
 		}
 		logger.Infof("Starting multicast %s", "")
 		m.multicast, err = multicast.New(m.core, m.logger, options...)
